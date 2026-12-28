@@ -185,6 +185,40 @@ def arbox_reassign(page, schedule_id, uf, full_name):
     return ok, res
 
 
+# ---------- service (box_category) change: same fieldsUpdate batch, proven
+# in-place on 2026-12-28 (same event id, no recreate, members untouched) ----------
+_MANAGE_HDR = {"token": JWT, "lang": "he", "manage": "system", "isargaz": "false"}
+
+def slot_category(date, schedule_id):
+    """Current box_category id of a scheduled session, via the manage schedule
+    read (the public schedule has no category id). None if not found."""
+    try:
+        st, tx = _post(f"{ARBOX_BASE}/api/manage/v2/schedule/getScheduleBetweenDates",
+                       {"from": date, "to": date, "locations_box_id": LOCATION_ID},
+                       headers=_MANAGE_HDR)
+        rows = json.loads(tx).get("data", [])
+    except Exception:
+        return None
+    for r in rows:
+        if (r.get("schedule_id") or r.get("id")) == schedule_id:
+            bc = r.get("box_categories") or {}
+            return bc.get("id")
+    return None
+
+def arbox_set_category(page, schedule_id, cat_id):
+    """In-place change of a session's box_category (its service). Same mechanism
+    as updateEventStaff. Verified reversible/in-place; never cancels or recreates."""
+    payload = {"data": [{"functionName": "updateBoxCategory", "params": {
+        "schedule_id": schedule_id, "is_series": False, "series_id": None,
+        "box_category_fk": cat_id, "category_id": cat_id,
+        "date": None, "start_time": None, "end_time": None,
+    }}]}
+    res = page.evaluate(_ARBOX_JS, [json.dumps(payload), JWT])
+    body = res.get("body") or ""
+    ok = res.get("status") == 200 and "updateBoxCategory" in body and "error" not in body.lower()
+    return ok, res
+
+
 # ---------- queue (Apps Script, or local file in dry-run) ----------
 
 def fetch_queue():
@@ -251,12 +285,42 @@ def push_snapshot():
         )
     except Exception as e:
         print("roster fetch failed (pushing slots only):", e)
+    # Per-instructor services (box_category id + name) for the reform's service
+    # swap: the form lets the substitute pick which of HER services the slot
+    # becomes. Built by joining the public schedule (staff name + schedule_id)
+    # with the manage schedule (schedule_id -> box_category id) over the same
+    # window. Non-fatal: on failure we push no services and the form falls back
+    # to a staff-only swap.
+    services = {}
+    try:
+        _, tx2 = _post(f"{ARBOX_BASE}/api/manage/v2/schedule/getScheduleBetweenDates",
+                       {"from": today, "to": to, "locations_box_id": LOCATION_ID},
+                       headers=_MANAGE_HDR)
+        cat_by_sid = {}
+        for mr in json.loads(tx2).get("data", []):
+            msid = mr.get("schedule_id") or mr.get("id")
+            bc = mr.get("box_categories") or {}
+            if msid and bc.get("id") and bc.get("name") and label_allowed(bc.get("name")):
+                cat_by_sid[msid] = (bc["id"], bc["name"])
+        byname = {}
+        for r in rows:
+            nm = (r.get("staff_member") or {}).get("name")
+            sidp = r.get("schedule_id")
+            if nm and sidp in cat_by_sid:
+                cid, cnm = cat_by_sid[sidp]
+                byname.setdefault(nm, {})[cid] = cnm
+        services = {nm: [{"id": cid, "name": cnm} for cid, cnm in cats.items()]
+                    for nm, cats in byname.items()}
+    except Exception as e:
+        print("services build failed (staff-only swaps):", e)
     try:
         payload = {"action": "setsnapshot", "key": SHARED_SECRET, "snapshot": snap}
         if roster:
             payload["roster"] = roster
+        if services:
+            payload["services"] = services
         _post(APPS_SCRIPT_URL, payload)
-        print(f"snapshot pushed: {len(snap)} slots, {len(roster)} roster")
+        print(f"snapshot pushed: {len(snap)} slots, {len(roster)} roster, {len(services)} instructors w/ services")
     except Exception as e:
         print("snapshot push failed:", e)
 
@@ -272,6 +336,8 @@ def push_snapshot():
         }
         if roster:
             doc["roster"] = roster
+        if services:
+            doc["services"] = services
         os.makedirs("docs", exist_ok=True)
         with open(os.path.join("docs", "snapshot.json"), "w", encoding="utf-8") as fh:
             json.dump(doc, fh, ensure_ascii=False, separators=(",", ":"))
@@ -308,19 +374,43 @@ def process_row(page, row, coaches, today):
     # Arbox checks below — they must compare against the Arbox email.
     notify_email = CALENDAR_EMAIL_OVERRIDE.get(sub, sub_email)
 
-    if current_email and sub_email and current_email.lower() == sub_email.lower():
-        print(f"  row {rid}: Arbox already shows {sub}; skipping write")
+    # 2027 reform: a swap may ALSO change the session's service (box_category) to
+    # the substitute's own. The form sends target_category_id ONLY when the
+    # substitute has a service of her own and picked it; absent -> staff-only, as
+    # before. The skip-shortcut below checks BOTH staff and service, so a
+    # half-done swap (staff set, service not) is not marked done. See ledger 28.12.
+    target_cat = row.get("target_category_id")
+    try:
+        target_cat = int(target_cat) if str(target_cat or "").strip() not in ("", "null", "None") else None
+    except (TypeError, ValueError):
+        target_cat = None
+
+    staff_ok = bool(current_email and sub_email and current_email.lower() == sub_email.lower())
+    cat_ok = True
+    if target_cat:
+        cat_ok = (slot_category(date, sid) == target_cat)
+
+    if staff_ok and cat_ok:
+        print(f"  row {rid}: Arbox already shows {sub}" + (" + target service" if target_cat else "") + "; skipping write")
         return finalize(rid, "done", "", notify_email, sub_first)
 
-    ok, res = arbox_reassign(page, sid, uf, sub)
-    if not ok:
-        return finalize(rid, "error", f"arbox write failed ({res.get('status')})")
+    if not staff_ok:
+        ok, res = arbox_reassign(page, sid, uf, sub)
+        if not ok:
+            return finalize(rid, "error", f"arbox write failed ({res.get('status')})")
+        _, after_email = find_slot(date, start, label)
+        if not (after_email and sub_email and after_email.lower() == sub_email.lower()):
+            return finalize(rid, "error", "arbox write not reflected on verify")
 
-    _, after_email = find_slot(date, start, label)
-    if not (after_email and sub_email and after_email.lower() == sub_email.lower()):
-        return finalize(rid, "error", "arbox write not reflected on verify")
+    if target_cat and not cat_ok:
+        okc, resc = arbox_set_category(page, sid, target_cat)
+        if not okc:
+            return finalize(rid, "error", f"arbox category write failed ({resc.get('status')})")
+        if slot_category(date, sid) != target_cat:
+            return finalize(rid, "error", "arbox category not reflected on verify")
 
-    print(f"  row {rid}: {sub} now on {date} {start} ({label}) — verified")
+    extra = f" + service {target_cat}" if target_cat else ""
+    print(f"  row {rid}: {sub} now on {date} {start} ({label}){extra} — verified")
     finalize(rid, "done", "", notify_email, sub_first, original_email=current_email or "")
 
 
