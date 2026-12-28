@@ -1,0 +1,61 @@
+name: probe-event-type
+
+# One-off, manually triggered probe for the 2027 service-swap reform.
+# Separate from process-swaps (its gate is scoped to its own workflow, so this
+# does NOT make the live runner exit, and vice versa). Read-only in PHASE=recon;
+# PHASE=write does a reversible test on an EMPTY slot only.
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "recon | write"
+        required: true
+        default: "recon"
+      slot_sid:
+        description: "schedule_id of the empty test slot (write)"
+        required: false
+        default: ""
+      from_cat:
+        description: "current box_category id (write)"
+        required: false
+        default: ""
+      to_cat:
+        description: "target box_category id to switch to (write)"
+        required: false
+        default: ""
+      slot_date:
+        description: "slot date YYYY-MM-DD (write)"
+        required: false
+        default: ""
+      slot_time:
+        description: "slot start HH:MM (write)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright + Chromium
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+      - name: Run probe
+        env:
+          ARBOX_JWT: ${{ secrets.ARBOX_JWT }}
+          ARBOX_API_KEY: ${{ secrets.ARBOX_API_KEY }}
+          PHASE: ${{ github.event.inputs.phase }}
+          SLOT_SID: ${{ github.event.inputs.slot_sid }}
+          FROM_CAT: ${{ github.event.inputs.from_cat }}
+          TO_CAT: ${{ github.event.inputs.to_cat }}
+          SLOT_DATE: ${{ github.event.inputs.slot_date }}
+          SLOT_TIME: ${{ github.event.inputs.slot_time }}
+        run: python -X utf8 probe_event_type.py
