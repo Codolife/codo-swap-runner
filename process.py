@@ -33,6 +33,27 @@ def _norm(s):
 
 LOCATION_ID = 19747
 ALLOWED_SESSIONS = {_norm(x) for x in ("קודו אונליין", "CoWork Online", "קודו אונליין סופ\"ש")}
+# 2027 reform: sessions are renamed per instructor + topic, e.g.
+# "קודו עם אפרת- כלים דיגיטליים", "CoWork עם אביב", "קודו סופ\"ש משכית- ...".
+# A swap is allowed on any Co.Do online-track session (regular / CoWork / weekend),
+# matched by prefix, PLUS the legacy generic names still used on not-yet-renamed
+# dates. One-off specials (מרתון, פופ-אפ, סדנה) stay NOT swappable here on purpose.
+_ALLOW_PREFIXES = tuple(_norm(p) for p in ("קודו עם ", "CoWork עם ", "קודו סופ\"ש"))
+
+def label_allowed(label):
+    if not label:
+        return True
+    n = _norm(label)
+    return n in ALLOWED_SESSIONS or n.startswith(_ALLOW_PREFIXES)
+
+def _track(name):
+    n = _norm(name)
+    if "CoWork" in n:
+        return "cowork"
+    if "סופ\"ש" in n or "סופ״ש" in n:
+        return "weekend"
+    return "online"
+
 ARBOX_BASE = "https://arboxserver.arboxapp.com"
 
 JWT = os.environ.get("ARBOX_JWT", "")
@@ -122,9 +143,16 @@ def find_slot(date, start_time, session_label):
     rows = schedule_for(date)
     cands = [r for r in rows if (r.get("start_time") or "")[:5] == start_time[:5]]
     if session_label:
-        exact = [r for r in cands if _norm(r.get("session_name")) == _norm(session_label)]
+        n = _norm(session_label)
+        exact = [r for r in cands if _norm(r.get("session_name")) == n]
         if exact:
             cands = exact
+        elif len(cands) > 1:
+            # generic/legacy label against renamed slots: disambiguate by track
+            tr = _track(session_label)
+            track = [r for r in cands if _track(r.get("session_name")) == tr]
+            if track:
+                cands = track
     if len(cands) != 1:
         return None, None
     r = cands[0]
@@ -260,7 +288,7 @@ def process_row(page, row, coaches, today):
     label = row.get("session_label") or ""
     original = row.get("original_instructor"); sub = row.get("substitute_instructor")
 
-    if label and _norm(label) not in ALLOWED_SESSIONS:
+    if not label_allowed(label):
         return finalize(rid, "error", f"session '{label}' not allowed")
     if date < today:
         return  # past slot: leave it, do not touch a class that already happened
