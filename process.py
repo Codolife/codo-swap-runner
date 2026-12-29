@@ -84,6 +84,14 @@ CALENDAR_EMAIL_OVERRIDE = {
     "יעל משעני אובל": "yaelmishmish@gmail.com",
 }
 
+# A service title that carries only a first name shared by two coaches can't be
+# auto-assigned. Tamar resolves which coach owns it. Keyed by the exact title
+# token (the name as written in the title, e.g. "CoWork עם יסמין" -> "יסמין").
+# Tamar 2026-12-29: "CoWork עם יסמין" is יסמין פלברבאום קורן (not גלקר וייסבורד).
+TITLE_OWNER_OVERRIDE = {
+    "יסמין": "יסמין פלברבאום קורן",
+}
+
 # Arbox's WAF rejects the default Python-urllib agent (403), so we present a
 # normal browser User-Agent on every plain-HTTP read.
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -290,7 +298,9 @@ def build_services(coach_names, date_from, date_to):
         tok = _instructor_token(cnm)
         if not tok:
             continue  # generic session, nobody's own
-        owner = _match_coach(tok, coach_names)
+        owner = TITLE_OWNER_OVERRIDE.get(tok) or _match_coach(tok, coach_names)
+        if owner and owner not in coach_names:
+            owner = None  # override points at a coach not in the active pool
         if not owner:
             skipped.append(cnm)
             continue  # unknown or ambiguous instructor -> leave as staff-only
