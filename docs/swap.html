@@ -368,6 +368,7 @@
         selectedSession = row.session;
         manualDateTimeWrap.style.display = 'none';
         manualToggle.textContent = 'לא מוצא.ת את המשבצת למעלה? הזן/י ידנית';
+        refreshServicePicker();
       });
       upcomingList.appendChild(btn);
     });
@@ -384,16 +385,33 @@
     el.addEventListener('change', function(){
       Array.prototype.forEach.call(upcomingList.children, function(row){ row.classList.remove('selected'); });
       selectedSession = 'קודו אונליין';
+      refreshServicePicker();
     });
   });
 
-  // When a substitute is chosen, the slot becomes HER service. If she teaches one
-  // service it is used automatically; several, she picks; none (a reserve) keeps
-  // the original service name and only the instructor changes.
+  // Track of a session name, matching the runner's _track: CoWork / weekend / online.
+  function jsTrack(name){
+    var n = String(name || '');
+    if (n.indexOf('CoWork') !== -1) return 'cowork';
+    if (n.indexOf('סופ"ש') !== -1 || n.indexOf('סופ״ש') !== -1) return 'weekend';
+    return 'online';
+  }
+  // The track of the slot currently chosen (picked slot, or the manual session type).
+  function currentSlotTrack(){
+    var base = (manualDateTimeWrap.style.display !== 'none') ? (sessionTypeInput.value || '') : selectedSession;
+    return jsTrack(base);
+  }
+  // When a substitute (and a slot) are chosen, the slot becomes HER service on the
+  // SAME track. One matching service -> used automatically; several -> she picks;
+  // none (a reserve, or no same-track service) -> only the instructor changes.
+  function servicesForSub(){
+    var tr = currentSlotTrack();
+    return (SERVICES[subSelect.value] || []).filter(function(s){ return (s.track || 'online') === tr; });
+  }
   function refreshServicePicker(){
     selectedServiceCat = null;
     serviceSelect.innerHTML = '<option value="" selected disabled>בחר.י מפגש</option>';
-    var list = SERVICES[subSelect.value] || [];
+    var list = servicesForSub();
     if (list.length === 1) {
       selectedServiceCat = String(list[0].id);
       serviceWrap.style.display = 'none';
@@ -408,6 +426,7 @@
     postHeight();
   }
   subSelect.addEventListener('change', refreshServicePicker);
+  sessionTypeInput.addEventListener('change', refreshServicePicker);
   serviceSelect.addEventListener('change', function(){ selectedServiceCat = serviceSelect.value || null; });
 
   function setStatusIcon(kind){
@@ -499,14 +518,11 @@
         errorLine.style.display = 'block'; postHeight(); return;
       }
     }
-    // If the substitute has several services she must pick which one the slot becomes.
-    if ((SERVICES[sub] || []).length > 1 && !selectedServiceCat) {
+    // If the substitute has several same-track services she must pick which one.
+    if (servicesForSub().length > 1 && !selectedServiceCat) {
       errorLine.textContent = 'בחרי איזה מהמפגשים של המחליפ.ה המשבצת הופכת.';
       errorLine.style.display = 'block'; postHeight(); return;
     }
-    // Carry the chosen service's category to the runner inside session_label; the
-    // runner reads and strips the @@cat:N@@ marker and changes the Arbox service too.
-    if (selectedServiceCat) { sessionLabel = sessionLabel + ' @@cat:' + selectedServiceCat + '@@'; }
     submitBtn.disabled = true; submitBtn.textContent = 'שולחת…';
     swapSummaryText = sub + ' ' + replaceVerb(sub) + ' את ' + original + ' · ' + formatDateIL(date) + ' בשעה ' + time;
     jsonp({
@@ -516,7 +532,8 @@
       substitute_instructor: sub,
       date: date,
       start_time: time,
-      session_label: sessionLabel
+      session_label: sessionLabel,
+      target_category_id: selectedServiceCat || ''
     }, function(res){
       submitBtn.disabled = false; submitBtn.textContent = 'שליחה ✓';
       if (!res || !res.ok){
@@ -582,7 +599,7 @@
   function applySnapshot(res){
     SCHEDULE_SNAPSHOT = res.slots;
     ROSTER = res.roster || [];
-    SERVICES = {};  // CONTAINED 29.12: service picker off until the services map is rebuilt name-based + track-checked
+    SERVICES = res.services || {};  // substitute -> [{id,name,track}] of HER own services
     buildRoster();
     loadingBox.style.display = 'none';
     formBody.style.display = 'flex';
