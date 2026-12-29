@@ -218,6 +218,79 @@ def arbox_set_category(page, schedule_id, cat_id):
     ok = res.get("status") == 200 and "updateBoxCategory" in body and "error" not in body.lower()
     return ok, res
 
+def _slot_registered(date, schedule_id):
+    """How many participants are booked on a session (manage read). None if
+    unknown. Used only to log that a service change moved nobody."""
+    try:
+        st, tx = _post(f"{ARBOX_BASE}/api/manage/v2/schedule/getScheduleBetweenDates",
+                       {"from": date, "to": date, "locations_box_id": LOCATION_ID},
+                       headers=_MANAGE_HDR)
+        for r in json.loads(tx).get("data", []):
+            if (r.get("schedule_id") or r.get("id")) == schedule_id:
+                return r.get("registered")
+    except Exception:
+        pass
+    return None
+
+
+# ---------- per-instructor services (for the form picker AND the runner guard) ----------
+
+def _instructor_token(cat_name):
+    """The instructor named in a service title, e.g. 'קודו עם אפרת- כלים' -> 'אפרת',
+    'CoWork עם שיר' -> 'שיר'. None for a generic title with no 'עם ' (e.g.
+    'קודו אונליין', 'CoWork Online') — those are not anyone's own service."""
+    n = _norm(cat_name)
+    i = n.find("עם ")
+    if i == -1:
+        return None
+    rest = n[i + len("עם "):].strip()
+    j = rest.find("-")
+    if j != -1:
+        rest = rest[:j]
+    return rest.strip() or None
+
+def _match_coach(token, coach_names):
+    """Map a title token ('אפרת', 'יעל שלם') to the single full coach name it
+    belongs to. Returns None when it matches none or is ambiguous (e.g. the two
+    יעל are told apart because the title carries the family name)."""
+    cands = [c for c in coach_names if c == token or c.startswith(token + " ")]
+    return cands[0] if len(cands) == 1 else None
+
+def build_services(coach_names, date_from, date_to):
+    """Return (catalog, services). catalog = {cat_id: name} of allowed sessions
+    in the window. services = {full_coach_name: [{id,name,track}]}, each service
+    assigned by the instructor NAMED IN ITS TITLE (never by who is currently
+    staffed on it, which a swap would pollute). Generic and ambiguous titles are
+    dropped. Non-fatal: returns ({}, {}) on failure (-> staff-only swaps)."""
+    catalog = {}
+    try:
+        st, tx = _post(f"{ARBOX_BASE}/api/manage/v2/schedule/getScheduleBetweenDates",
+                       {"from": date_from, "to": date_to, "locations_box_id": LOCATION_ID},
+                       headers=_MANAGE_HDR)
+        for mr in json.loads(tx).get("data", []):
+            bc = mr.get("box_categories") or {}
+            cid, cnm = bc.get("id"), bc.get("name")
+            if cid and cnm and label_allowed(cnm):
+                catalog[cid] = cnm
+    except Exception as e:
+        print("category catalog fetch failed:", e)
+        return {}, {}
+    services, skipped = {}, []
+    for cid, cnm in catalog.items():
+        tok = _instructor_token(cnm)
+        if not tok:
+            continue  # generic session, nobody's own
+        owner = _match_coach(tok, coach_names)
+        if not owner:
+            skipped.append(cnm)
+            continue  # unknown or ambiguous instructor -> leave as staff-only
+        services.setdefault(owner, []).append({"id": cid, "name": cnm, "track": _track(cnm)})
+    for lst in services.values():
+        lst.sort(key=lambda s: s["name"])
+    if skipped:
+        print("services: could not assign (staff-only):", "; ".join(sorted(set(skipped))))
+    return catalog, services
+
 
 # ---------- queue (Apps Script, or local file in dry-run) ----------
 
@@ -285,32 +358,13 @@ def push_snapshot():
         )
     except Exception as e:
         print("roster fetch failed (pushing slots only):", e)
-    # Per-instructor services (box_category id + name) for the reform's service
-    # swap: the form lets the substitute pick which of HER services the slot
-    # becomes. Built by joining the public schedule (staff name + schedule_id)
-    # with the manage schedule (schedule_id -> box_category id) over the same
-    # window. Non-fatal: on failure we push no services and the form falls back
-    # to a staff-only swap.
+    # Per-instructor services (box_category id + name + track) for the reform's
+    # service swap: the form lets the substitute pick which of HER OWN services
+    # the slot becomes. Assigned by the instructor named in each service TITLE
+    # (not by who is staffed, which a swap would pollute). See build_services.
     services = {}
     try:
-        _, tx2 = _post(f"{ARBOX_BASE}/api/manage/v2/schedule/getScheduleBetweenDates",
-                       {"from": today, "to": to, "locations_box_id": LOCATION_ID},
-                       headers=_MANAGE_HDR)
-        cat_by_sid = {}
-        for mr in json.loads(tx2).get("data", []):
-            msid = mr.get("schedule_id") or mr.get("id")
-            bc = mr.get("box_categories") or {}
-            if msid and bc.get("id") and bc.get("name") and label_allowed(bc.get("name")):
-                cat_by_sid[msid] = (bc["id"], bc["name"])
-        byname = {}
-        for r in rows:
-            nm = (r.get("staff_member") or {}).get("name")
-            sidp = r.get("schedule_id")
-            if nm and sidp in cat_by_sid:
-                cid, cnm = cat_by_sid[sidp]
-                byname.setdefault(nm, {})[cid] = cnm
-        services = {nm: [{"id": cid, "name": cnm} for cid, cnm in cats.items()]
-                    for nm, cats in byname.items()}
+        services = build_services(list(coach_map().keys()), today, to)[1]
     except Exception as e:
         print("services build failed (staff-only swaps):", e)
     try:
@@ -348,26 +402,13 @@ def push_snapshot():
 
 # ---------- main ----------
 
-def process_row(page, row, coaches, today):
+def process_row(page, row, coaches, today, catalog=None, services=None):
+    catalog = catalog or {}
+    services = services or {}
     rid = row.get("row_id") or row.get("id")
     date = row.get("date"); start = row.get("start_time") or row.get("time")
     label = row.get("session_label") or ""
     original = row.get("original_instructor"); sub = row.get("substitute_instructor")
-
-    # The form may smuggle the chosen service's category into the label as a
-    # trailing " @@cat:N@@" marker, so no Apps Script column change is needed.
-    # Strip it before the label is used for the allowlist and the slot match;
-    # keep N as a fallback target category (see ledger 28.12 / 29.12).
-    label_cat = None
-    _tag = "@@cat:"
-    _i = label.find(_tag)
-    if _i != -1 and label.rstrip().endswith("@@"):
-        _digits = label[_i + len(_tag):].rstrip()
-        if _digits.endswith("@@"):
-            _digits = _digits[:-2].strip()
-        if _digits.isdigit():
-            label_cat = int(_digits)
-        label = label[:_i].rstrip()
 
     if not label_allowed(label):
         return finalize(rid, "error", f"session '{label}' not allowed")
@@ -399,8 +440,20 @@ def process_row(page, row, coaches, today):
         target_cat = int(target_cat) if str(target_cat or "").strip() not in ("", "null", "None") else None
     except (TypeError, ValueError):
         target_cat = None
-    if target_cat is None:
-        target_cat = label_cat  # fallback: category smuggled in the label marker
+
+    # SAFETY (rule 10): the form is anonymous, so the runner itself refuses any
+    # category that is not the substitute's OWN service (named for her in the
+    # title) AND on the same track as the slot. An invalid/foreign/off-track id
+    # falls back to a staff-only swap, logged. This holds the permission scope
+    # "רק לקטגוריה של המחליפה עצמה" in code, not in trust. See ledger 29.12.
+    if target_cat is not None:
+        cat_name = catalog.get(target_cat)
+        own_ids = {s["id"] for s in services.get(sub, [])}
+        track_ok = bool(cat_name) and _track(cat_name) == _track(label)
+        if target_cat not in own_ids or not track_ok:
+            print(f"  row {rid}: target service {target_cat} rejected "
+                  f"(not {sub}'s own same-track service); doing staff-only")
+            target_cat = None
 
     staff_ok = bool(current_email and sub_email and current_email.lower() == sub_email.lower())
     cat_ok = True
@@ -420,11 +473,19 @@ def process_row(page, row, coaches, today):
             return finalize(rid, "error", "arbox write not reflected on verify")
 
     if target_cat and not cat_ok:
+        # Log the booking count before and after the service change so the first
+        # real booked swap can be checked for "no member notified / nobody dropped"
+        # (the promise to Tamar). The staff change has never notified members in
+        # months; the category change uses the same in-place mechanism.
+        reg_before = _slot_registered(date, sid)
         okc, resc = arbox_set_category(page, sid, target_cat)
         if not okc:
             return finalize(rid, "error", f"arbox category write failed ({resc.get('status')})")
         if slot_category(date, sid) != target_cat:
             return finalize(rid, "error", "arbox category not reflected on verify")
+        reg_after = _slot_registered(date, sid)
+        print(f"  row {rid}: service -> {target_cat}; registered before={reg_before} after={reg_after} "
+              f"(watch: should be unchanged, no member moved or notified)")
 
     extra = f" + service {target_cat}" if target_cat else ""
     print(f"  row {rid}: {sub} now on {date} {start} ({label}){extra} — verified")
@@ -440,6 +501,14 @@ def run_cycle():
 
     today = israel_today()
     coaches = coach_map()
+    # Owner-by-title services + catalog, so the runner can verify a requested
+    # category is the substitute's own same-track service before writing it.
+    to = time.strftime("%Y-%m-%d", time.localtime(time.time() + 31 * 86400))
+    try:
+        catalog, services = build_services(list(coaches.keys()), today, to)
+    except Exception as e:
+        print("services/catalog build failed (swaps stay staff-only):", e)
+        catalog, services = {}, {}
 
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
@@ -451,7 +520,7 @@ def run_cycle():
             print("nav note:", e)
         for row in queue:
             try:
-                process_row(page, row, coaches, today)
+                process_row(page, row, coaches, today, catalog, services)
             except Exception as e:
                 rid = row.get("row_id") or row.get("id")
                 print(f"  row {rid}: unexpected error: {e}")
