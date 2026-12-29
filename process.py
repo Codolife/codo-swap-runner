@@ -354,6 +354,21 @@ def process_row(page, row, coaches, today):
     label = row.get("session_label") or ""
     original = row.get("original_instructor"); sub = row.get("substitute_instructor")
 
+    # The form may smuggle the chosen service's category into the label as a
+    # trailing " @@cat:N@@" marker, so no Apps Script column change is needed.
+    # Strip it before the label is used for the allowlist and the slot match;
+    # keep N as a fallback target category (see ledger 28.12 / 29.12).
+    label_cat = None
+    _tag = "@@cat:"
+    _i = label.find(_tag)
+    if _i != -1 and label.rstrip().endswith("@@"):
+        _digits = label[_i + len(_tag):].rstrip()
+        if _digits.endswith("@@"):
+            _digits = _digits[:-2].strip()
+        if _digits.isdigit():
+            label_cat = int(_digits)
+        label = label[:_i].rstrip()
+
     if not label_allowed(label):
         return finalize(rid, "error", f"session '{label}' not allowed")
     if date < today:
@@ -384,6 +399,8 @@ def process_row(page, row, coaches, today):
         target_cat = int(target_cat) if str(target_cat or "").strip() not in ("", "null", "None") else None
     except (TypeError, ValueError):
         target_cat = None
+    if target_cat is None:
+        target_cat = label_cat  # fallback: category smuggled in the label marker
 
     staff_ok = bool(current_email and sub_email and current_email.lower() == sub_email.lower())
     cat_ok = True
