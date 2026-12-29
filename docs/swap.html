@@ -150,6 +150,10 @@
         <label class="field-label" for="subSelect">מי המחליף.ה?</label>
         <select id="subSelect"><option value="" selected disabled>בחר.י מנחה</option></select>
       </div>
+      <div class="field" id="serviceWrap" style="display:none;">
+        <label class="field-label" for="serviceSelect">איזה מהמפגשים של המחליפ.ה?</label>
+        <select id="serviceSelect"><option value="" selected disabled>בחר.י מפגש</option></select>
+      </div>
       <button type="button" class="manual-toggle" id="manualToggle">לא מוצא.ת את המשבצת למעלה? הזן/י ידנית</button>
       <div class="row2" id="manualDateTimeWrap" style="display:none;">
         <div class="field">
@@ -248,9 +252,13 @@
 
   var SCHEDULE_SNAPSHOT = [];
   var ROSTER = [];  // full Arbox instructor pool, incl. reserves without a slot
+  var SERVICES = {};  // substitute name -> [{id,name}] of the services she currently teaches
+  var selectedServiceCat = null;  // the box_category id the slot should become, or null = keep (staff-only)
   var requesterSelect = document.getElementById('requesterSelect');
   var originalSelect = document.getElementById('originalSelect');
   var subSelect = document.getElementById('subSelect');
+  var serviceSelect = document.getElementById('serviceSelect');
+  var serviceWrap = document.getElementById('serviceWrap');
   var dateInput = document.getElementById('dateInput');
   var timeInput = document.getElementById('timeInput');
   var errorLine = document.getElementById('errorLine');
@@ -379,6 +387,29 @@
     });
   });
 
+  // When a substitute is chosen, the slot becomes HER service. If she teaches one
+  // service it is used automatically; several, she picks; none (a reserve) keeps
+  // the original service name and only the instructor changes.
+  function refreshServicePicker(){
+    selectedServiceCat = null;
+    serviceSelect.innerHTML = '<option value="" selected disabled>בחר.י מפגש</option>';
+    var list = SERVICES[subSelect.value] || [];
+    if (list.length === 1) {
+      selectedServiceCat = String(list[0].id);
+      serviceWrap.style.display = 'none';
+    } else if (list.length > 1) {
+      list.forEach(function(s){
+        var o = document.createElement('option'); o.value = String(s.id); o.textContent = s.name; serviceSelect.appendChild(o);
+      });
+      serviceWrap.style.display = 'block';
+    } else {
+      serviceWrap.style.display = 'none';
+    }
+    postHeight();
+  }
+  subSelect.addEventListener('change', refreshServicePicker);
+  serviceSelect.addEventListener('change', function(){ selectedServiceCat = serviceSelect.value || null; });
+
   function setStatusIcon(kind){
     if (kind === 'spin'){ statusIcon.className = 'status-icon'; statusIcon.innerHTML = '<span class="spinner"></span>'; }
     else if (kind === 'done'){ statusIcon.className = 'status-icon'; statusIcon.textContent = '✓'; }
@@ -468,6 +499,14 @@
         errorLine.style.display = 'block'; postHeight(); return;
       }
     }
+    // If the substitute has several services she must pick which one the slot becomes.
+    if ((SERVICES[sub] || []).length > 1 && !selectedServiceCat) {
+      errorLine.textContent = 'בחרי איזה מהמפגשים של המחליפ.ה המשבצת הופכת.';
+      errorLine.style.display = 'block'; postHeight(); return;
+    }
+    // Carry the chosen service's category to the runner inside session_label; the
+    // runner reads and strips the @@cat:N@@ marker and changes the Arbox service too.
+    if (selectedServiceCat) { sessionLabel = sessionLabel + ' @@cat:' + selectedServiceCat + '@@'; }
     submitBtn.disabled = true; submitBtn.textContent = 'שולחת…';
     swapSummaryText = sub + ' ' + replaceVerb(sub) + ' את ' + original + ' · ' + formatDateIL(date) + ' בשעה ' + time;
     jsonp({
@@ -497,6 +536,7 @@
     formBody.style.display = 'flex';
     originalSelect.value = requesterSelect.value; subSelect.value = ''; dateInput.value = ''; timeInput.value = '';
     selectedSession = 'קודו אונליין';
+    refreshServicePicker();
     Array.prototype.forEach.call(upcomingList.children, function(row){ row.classList.remove('selected'); });
     postHeight();
   });
@@ -542,6 +582,7 @@
   function applySnapshot(res){
     SCHEDULE_SNAPSHOT = res.slots;
     ROSTER = res.roster || [];
+    SERVICES = res.services || {};
     buildRoster();
     loadingBox.style.display = 'none';
     formBody.style.display = 'flex';
