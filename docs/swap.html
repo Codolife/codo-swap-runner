@@ -582,7 +582,7 @@
   function applySnapshot(res){
     SCHEDULE_SNAPSHOT = res.slots;
     ROSTER = res.roster || [];
-    SERVICES = res.services || {};
+    SERVICES = {};  // CONTAINED 29.12: service picker off until the services map is rebuilt name-based + track-checked
     buildRoster();
     loadingBox.style.display = 'none';
     formBody.style.display = 'flex';
