@@ -154,9 +154,11 @@ def find_slot(date, start_time, session_label):
             if track:
                 cands = track
     if len(cands) != 1:
-        return None, None
+        return None, None, None
     r = cands[0]
-    return r.get("schedule_id"), ((r.get("staff_member") or {}).get("email"))
+    return (r.get("schedule_id"),
+            ((r.get("staff_member") or {}).get("email")),
+            r.get("session_name"))
 
 
 # ---------- the one browser-gated call: Arbox instructor reassignment ----------
@@ -215,7 +217,10 @@ def arbox_set_category(page, schedule_id, cat_id):
     }}]}
     res = page.evaluate(_ARBOX_JS, [json.dumps(payload), JWT])
     body = res.get("body") or ""
-    ok = res.get("status") == 200 and "updateBoxCategory" in body and "error" not in body.lower()
+    # Success = HTTP 200 and the function name echoed. The authoritative check is
+    # the slot_category re-read by the caller, so don't fail on a harmless
+    # "errors":[] in the body.
+    ok = res.get("status") == 200 and "updateBoxCategory" in body
     return ok, res
 
 def _slot_registered(date, schedule_id):
@@ -237,17 +242,19 @@ def _slot_registered(date, schedule_id):
 
 def _instructor_token(cat_name):
     """The instructor named in a service title, e.g. 'קודו עם אפרת- כלים' -> 'אפרת',
-    'CoWork עם שיר' -> 'שיר'. None for a generic title with no 'עם ' (e.g.
-    'קודו אונליין', 'CoWork Online') — those are not anyone's own service."""
+    'CoWork עם שיר' -> 'שיר', 'קודו סופ\"ש משכית- ...' -> 'משכית'. None for a generic
+    title (e.g. 'קודו אונליין', 'CoWork Online', 'קודו אונליין סופ\"ש') — those are
+    not anyone's own service."""
     n = _norm(cat_name)
-    i = n.find("עם ")
-    if i == -1:
-        return None
-    rest = n[i + len("עם "):].strip()
-    j = rest.find("-")
-    if j != -1:
-        rest = rest[:j]
-    return rest.strip() or None
+    for marker in ("עם ", "סופ\"ש ", "סופ״ש "):
+        i = n.find(marker)
+        if i != -1:
+            rest = n[i + len(marker):].strip()
+            j = rest.find("-")
+            if j != -1:
+                rest = rest[:j]
+            return rest.strip() or None
+    return None
 
 def _match_coach(token, coach_names):
     """Map a title token ('אפרת', 'יעל שלם') to the single full coach name it
@@ -262,6 +269,9 @@ def build_services(coach_names, date_from, date_to):
     assigned by the instructor NAMED IN ITS TITLE (never by who is currently
     staffed on it, which a swap would pollute). Generic and ambiguous titles are
     dropped. Non-fatal: returns ({}, {}) on failure (-> staff-only swaps)."""
+    # Match only against real, substitutable instructors, so an excluded/inactive
+    # coach (e.g. "תמר טאובר פאוזנר") does not make a first-name token ambiguous.
+    coach_names = [c for c in coach_names if c and "ניסיון" not in c and c not in EXCLUDE_COACHES]
     catalog = {}
     try:
         st, tx = _post(f"{ARBOX_BASE}/api/manage/v2/schedule/getScheduleBetweenDates",
@@ -419,7 +429,7 @@ def process_row(page, row, coaches, today, catalog=None, services=None):
     if not sub_info or not sub_info.get("user_fk"):
         return finalize(rid, "error", f"substitute '{sub}' not in Arbox coaches")
 
-    sid, current_email = find_slot(date, start, label)
+    sid, current_email, actual_name = find_slot(date, start, label)
     if not sid:
         return finalize(rid, "error", "no unique matching Arbox slot")
 
@@ -441,18 +451,21 @@ def process_row(page, row, coaches, today, catalog=None, services=None):
     except (TypeError, ValueError):
         target_cat = None
 
-    # SAFETY (rule 10): the form is anonymous, so the runner itself refuses any
-    # category that is not the substitute's OWN service (named for her in the
-    # title) AND on the same track as the slot. An invalid/foreign/off-track id
-    # falls back to a staff-only swap, logged. This holds the permission scope
-    # "רק לקטגוריה של המחליפה עצמה" in code, not in trust. See ledger 29.12.
+    # SAFETY (rule 10): the form is anonymous and its label is not trusted. The
+    # runner refuses any category that is not the substitute's OWN service, or is
+    # on a different track than the slot's REAL session (actual_name from Arbox,
+    # not the submitted label), or whose real session is not swappable at all
+    # (e.g. a מרתון/פופ-אפ). Any of these -> staff-only swap, logged. Holds the
+    # permission scope "רק לקטגוריה של המחליפה עצמה" in code. See ledger 29.12.
     if target_cat is not None:
         cat_name = catalog.get(target_cat)
         own_ids = {s["id"] for s in services.get(sub, [])}
-        track_ok = bool(cat_name) and _track(cat_name) == _track(label)
+        slot_ok = bool(actual_name) and label_allowed(actual_name)
+        track_ok = bool(cat_name) and slot_ok and _track(cat_name) == _track(actual_name)
         if target_cat not in own_ids or not track_ok:
             print(f"  row {rid}: target service {target_cat} rejected "
-                  f"(not {sub}'s own same-track service); doing staff-only")
+                  f"(not {sub}'s own same-track service for real slot "
+                  f"'{actual_name}'); doing staff-only")
             target_cat = None
 
     staff_ok = bool(current_email and sub_email and current_email.lower() == sub_email.lower())
@@ -468,10 +481,11 @@ def process_row(page, row, coaches, today, catalog=None, services=None):
         ok, res = arbox_reassign(page, sid, uf, sub)
         if not ok:
             return finalize(rid, "error", f"arbox write failed ({res.get('status')})")
-        _, after_email = find_slot(date, start, label)
+        _, after_email, _ = find_slot(date, start, label)
         if not (after_email and sub_email and after_email.lower() == sub_email.lower()):
             return finalize(rid, "error", "arbox write not reflected on verify")
 
+    svc_note = ""
     if target_cat and not cat_ok:
         # Log the booking count before and after the service change so the first
         # real booked swap can be checked for "no member notified / nobody dropped"
@@ -479,17 +493,21 @@ def process_row(page, row, coaches, today, catalog=None, services=None):
         # months; the category change uses the same in-place mechanism.
         reg_before = _slot_registered(date, sid)
         okc, resc = arbox_set_category(page, sid, target_cat)
-        if not okc:
-            return finalize(rid, "error", f"arbox category write failed ({resc.get('status')})")
-        if slot_category(date, sid) != target_cat:
-            return finalize(rid, "error", "arbox category not reflected on verify")
-        reg_after = _slot_registered(date, sid)
-        print(f"  row {rid}: service -> {target_cat}; registered before={reg_before} after={reg_after} "
-              f"(watch: should be unchanged, no member moved or notified)")
+        if okc and slot_category(date, sid) == target_cat:
+            reg_after = _slot_registered(date, sid)
+            print(f"  row {rid}: service -> {target_cat}; registered before={reg_before} after={reg_after} "
+                  f"(watch: should be unchanged, no member moved or notified)")
+        else:
+            # The INSTRUCTOR is already swapped and verified; do not sink the whole
+            # swap over the service step. Keep staff-only so the calendar invite and
+            # the substitute's email still go out, and note it on the done row.
+            svc_note = "השירות לא שונה, הוחלפה מנחה בלבד"
+            print(f"  row {rid}: service change to {target_cat} did not take "
+                  f"({resc.get('status')}); kept staff-only, service unchanged")
 
-    extra = f" + service {target_cat}" if target_cat else ""
-    print(f"  row {rid}: {sub} now on {date} {start} ({label}){extra} — verified")
-    finalize(rid, "done", "", notify_email, sub_first, original_email=current_email or "")
+    extra = f" + service {target_cat}" if (target_cat and not svc_note) else ""
+    print(f"  row {rid}: {sub} now on {date} {start} ({actual_name or label}){extra} — verified")
+    finalize(rid, "done", svc_note, notify_email, sub_first, original_email=current_email or "")
 
 
 def run_cycle():
