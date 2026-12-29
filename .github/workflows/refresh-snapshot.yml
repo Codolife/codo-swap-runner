@@ -1,0 +1,41 @@
+name: refresh-snapshot
+
+# One-shot manual refresh of the form's picker data (docs/snapshot.json + the
+# Apps Script meta cache). Runs push_snapshot() once and commits the file, so a
+# corrected services map goes live within a minute instead of waiting for the
+# long poll run to end. Safe to run any time; read-only against Arbox.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps (HTTP only; no browser needed)
+        run: pip install -r requirements.txt
+      - name: Build and push snapshot
+        env:
+          ARBOX_JWT: ${{ secrets.ARBOX_JWT }}
+          ARBOX_API_KEY: ${{ secrets.ARBOX_API_KEY }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          SHARED_SECRET: ${{ secrets.SHARED_SECRET }}
+        run: python -c "import process; process.push_snapshot()"
+      - name: Commit snapshot.json if it changed
+        run: |
+          if ! git diff --quiet -- docs/snapshot.json; then
+            git config user.name "codo-swap-bot"
+            git config user.email "bot@codolife.com"
+            git add docs/snapshot.json
+            git commit -m "snapshot: refresh picker data (manual) [skip ci]"
+            git push && echo "committed" || echo "push skipped"
+          else
+            echo "snapshot.json unchanged"
+          fi
